@@ -3,6 +3,7 @@ import logging
 from time import monotonic
 
 from aiogram import Bot, Dispatcher, F, BaseMiddleware
+from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command, CommandStart, CommandObject
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
@@ -84,6 +85,12 @@ class AdminStates(StatesGroup):
     adding_admin_id = State()
     setting_channel_id = State()
     setting_channel_url = State()
+
+
+class TicketStates(StatesGroup):
+    creating_ticket = State()
+    user_replying = State()  # data: ticket_id
+    admin_replying = State()  # data: ticket_id
 
 
 # ---------- Keyboards ----------
@@ -1037,11 +1044,274 @@ async def support_handler(message: Message, state: FSMContext):
     await state.clear()
     kb = InlineKeyboardMarkup(
         inline_keyboard=[
-            [InlineKeyboardButton(text="📞 ارتباط با پشتیبانی", url=f"https://t.me/{config.SUPPORT_USERNAME}")],
+            [InlineKeyboardButton(text="🎫 ثبت تیکت جدید", callback_data="ticket:new")],
+            [InlineKeyboardButton(text="📋 تیکت‌های من", callback_data="ticket:mylist")],
+            [InlineKeyboardButton(text="📞 ارتباط مستقیم با پشتیبانی", url=f"https://t.me/{config.SUPPORT_USERNAME}")],
             [InlineKeyboardButton(text="🔙 بازگشت به منو", callback_data="back:menu")],
         ]
     )
-    await message.answer("💬 برای ارتباط با پشتیبانی روی دکمه زیر بزنید:", reply_markup=kb)
+    await message.answer(
+        "💬 برای ارتباط با پشتیبانی می‌تونید یه تیکت ثبت کنید یا مستقیم پیام بدید:",
+        reply_markup=kb,
+    )
+
+
+# ---------- تیکت: ثبت تیکت جدید توسط کاربر ----------
+@dp.callback_query(F.data == "ticket:new")
+async def ticket_new_start(callback: CallbackQuery, state: FSMContext):
+    await state.set_state(TicketStates.creating_ticket)
+    await callback.message.edit_text(
+        "🎫 پیامتون رو بنویسید و بفرستید تا برای پشتیبانی ثبت بشه.\n\nبرای انصراف /cancel رو بزنید."
+    )
+    await callback.answer()
+
+
+@dp.message(TicketStates.creating_ticket, Command("cancel"))
+async def ticket_new_cancel(message: Message, state: FSMContext):
+    await state.clear()
+    await message.answer("❌ ثبت تیکت لغو شد.", reply_markup=main_menu_kb(message.from_user.id, await is_admin(message.from_user.id)))
+
+
+@dp.message(TicketStates.creating_ticket)
+async def ticket_new_finish(message: Message, state: FSMContext):
+    if not message.text:
+        await message.answer("لطفاً پیام‌تون رو به‌صورت متنی بفرستید.")
+        return
+    await state.clear()
+    ticket_id = await db.create_ticket(
+        user_id=message.from_user.id,
+        username=message.from_user.username or "",
+        full_name=message.from_user.full_name,
+        first_message=message.text,
+    )
+    await message.answer(
+        f"✅ تیکت شما با شماره #{ticket_id} ثبت شد. به‌محض پاسخ پشتیبانی، بهتون اطلاع می‌دیم.",
+        reply_markup=main_menu_kb(message.from_user.id, await is_admin(message.from_user.id)),
+    )
+
+    caption = (
+        f"🎫 <b>تیکت جدید #{ticket_id}</b>\n"
+        f"👤 از: {message.from_user.full_name} (@{message.from_user.username or '-'})\n"
+        f"🆔 آیدی: <code>{message.from_user.id}</code>\n\n"
+        f"💬 {message.text}"
+    )
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[[InlineKeyboardButton(text="✍️ پاسخ به تیکت", callback_data=f"ticketreply:{ticket_id}")]]
+    )
+    for admin_id in await get_all_admin_ids():
+        try:
+            await bot.send_message(admin_id, caption, parse_mode="HTML", reply_markup=kb)
+        except Exception as e:
+            logging.warning(f"Could not notify admin {admin_id} about new ticket: {e}")
+
+
+# ---------- تیکت: لیست تیکت‌های کاربر ----------
+TICKET_STATUS_LABEL = {"open": "🟡 در انتظار پاسخ", "answered": "🟢 پاسخ داده‌شده", "closed": "⚪️ بسته‌شده"}
+
+
+@dp.callback_query(F.data == "ticket:mylist")
+async def ticket_my_list(callback: CallbackQuery, state: FSMContext):
+    tickets = await db.get_user_tickets(callback.from_user.id)
+    if not tickets:
+        await callback.message.edit_text(
+            "📋 شما هنوز هیچ تیکتی ثبت نکردید.",
+            reply_markup=InlineKeyboardMarkup(
+                inline_keyboard=[[InlineKeyboardButton(text="🔙 بازگشت", callback_data="back:menu")]]
+            ),
+        )
+        await callback.answer()
+        return
+
+    rows = []
+    for t in tickets:
+        label = TICKET_STATUS_LABEL.get(t["status"], t["status"])
+        rows.append([InlineKeyboardButton(text=f"#{t['id']} - {label}", callback_data=f"ticketview:{t['id']}")])
+    rows.append([InlineKeyboardButton(text="🔙 بازگشت", callback_data="back:menu")])
+    await callback.message.edit_text("📋 <b>تیکت‌های شما:</b>", parse_mode="HTML", reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+    await callback.answer()
+
+
+async def build_ticket_thread_text(ticket_id: int) -> str:
+    ticket = await db.get_ticket(ticket_id)
+    messages = await db.get_ticket_messages(ticket_id)
+    label = TICKET_STATUS_LABEL.get(ticket["status"], ticket["status"])
+    lines = [f"🎫 <b>تیکت #{ticket_id}</b> — {label}\n"]
+    for m in messages:
+        sender_label = "👤 شما" if m["sender"] == "user" else "🛠 پشتیبانی"
+        lines.append(f"{sender_label}:\n{m['text']}\n")
+    return "\n".join(lines)
+
+
+@dp.callback_query(F.data.startswith("ticketview:"))
+async def ticket_view(callback: CallbackQuery, state: FSMContext):
+    ticket_id = int(callback.data.split(":")[1])
+    ticket = await db.get_ticket(ticket_id)
+    if not ticket or ticket["user_id"] != callback.from_user.id:
+        await callback.answer("این تیکت متعلق به شما نیست.", show_alert=True)
+        return
+
+    text = await build_ticket_thread_text(ticket_id)
+    rows = []
+    if ticket["status"] != "closed":
+        rows.append([InlineKeyboardButton(text="↩️ ارسال پاسخ", callback_data=f"ticketreply:{ticket_id}")])
+    rows.append([InlineKeyboardButton(text="🔙 بازگشت", callback_data="ticket:mylist")])
+    await callback.message.edit_text(text, parse_mode="HTML", reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+    await callback.answer()
+
+
+# ---------- تیکت: ارسال پاسخ (هم توسط کاربر، هم توسط ادمین) ----------
+@dp.callback_query(F.data.startswith("ticketreply:"))
+async def ticket_reply_start(callback: CallbackQuery, state: FSMContext):
+    ticket_id = int(callback.data.split(":")[1])
+    ticket = await db.get_ticket(ticket_id)
+    if not ticket:
+        await callback.answer("این تیکت پیدا نشد.", show_alert=True)
+        return
+
+    if await is_admin(callback.from_user.id):
+        await state.set_state(TicketStates.admin_replying)
+        await state.update_data(ticket_id=ticket_id)
+        await callback.message.answer(f"✍️ پاسخ‌تون رو برای تیکت #{ticket_id} بنویسید. برای انصراف /cancel رو بزنید.")
+    elif ticket["user_id"] == callback.from_user.id:
+        if ticket["status"] == "closed":
+            await callback.answer("این تیکت بسته شده و امکان پاسخ‌دادن نیست.", show_alert=True)
+            return
+        await state.set_state(TicketStates.user_replying)
+        await state.update_data(ticket_id=ticket_id)
+        await callback.message.answer(f"✍️ پاسخ‌تون رو برای تیکت #{ticket_id} بنویسید. برای انصراف /cancel رو بزنید.")
+    else:
+        await callback.answer("این تیکت متعلق به شما نیست.", show_alert=True)
+        return
+    await callback.answer()
+
+
+@dp.message(TicketStates.user_replying, Command("cancel"))
+@dp.message(TicketStates.admin_replying, Command("cancel"))
+async def ticket_reply_cancel(message: Message, state: FSMContext):
+    await state.clear()
+    await message.answer("❌ لغو شد.")
+
+
+@dp.message(TicketStates.user_replying)
+async def ticket_reply_user_finish(message: Message, state: FSMContext):
+    if not message.text:
+        await message.answer("لطفاً پاسخ رو به‌صورت متنی بفرستید.")
+        return
+    data = await state.get_data()
+    ticket_id = data["ticket_id"]
+    await state.clear()
+
+    ticket = await db.get_ticket(ticket_id)
+    if not ticket or ticket["status"] == "closed":
+        await message.answer("این تیکت دیگه در دسترس نیست.")
+        return
+
+    await db.add_ticket_message(ticket_id, "user", message.from_user.id, message.text)
+    await message.answer(f"✅ پاسخ شما برای تیکت #{ticket_id} ارسال شد.")
+
+    caption = (
+        f"↩️ <b>پاسخ جدید روی تیکت #{ticket_id}</b>\n"
+        f"👤 از: {message.from_user.full_name} (@{message.from_user.username or '-'})\n\n"
+        f"💬 {message.text}"
+    )
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[[InlineKeyboardButton(text="✍️ پاسخ به تیکت", callback_data=f"ticketreply:{ticket_id}")]]
+    )
+    for admin_id in await get_all_admin_ids():
+        try:
+            await bot.send_message(admin_id, caption, parse_mode="HTML", reply_markup=kb)
+        except Exception as e:
+            logging.warning(f"Could not notify admin {admin_id} about ticket reply: {e}")
+
+
+@dp.message(TicketStates.admin_replying)
+async def ticket_reply_admin_finish(message: Message, state: FSMContext):
+    if not message.text:
+        await message.answer("لطفاً پاسخ رو به‌صورت متنی بفرستید.")
+        return
+    data = await state.get_data()
+    ticket_id = data["ticket_id"]
+    await state.clear()
+
+    ticket = await db.get_ticket(ticket_id)
+    if not ticket:
+        await message.answer("این تیکت پیدا نشد.")
+        return
+
+    await db.add_ticket_message(ticket_id, "admin", message.from_user.id, message.text)
+    await message.answer(f"✅ پاسخ شما برای تیکت #{ticket_id} برای کاربر ارسال شد.")
+
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[[InlineKeyboardButton(text="↩️ ارسال پاسخ", callback_data=f"ticketreply:{ticket_id}")]]
+    )
+    try:
+        await bot.send_message(
+            ticket["user_id"],
+            f"🎫 پشتیبانی به تیکت #{ticket_id} شما پاسخ داد:\n\n💬 {message.text}",
+            reply_markup=kb,
+        )
+    except Exception as e:
+        logging.warning(f"Could not notify user {ticket['user_id']} about ticket reply: {e}")
+
+
+@dp.callback_query(F.data.startswith("ticketclose:"))
+async def ticket_close(callback: CallbackQuery, state: FSMContext):
+    if not await is_admin(callback.from_user.id):
+        await callback.answer("شما دسترسی ادمین ندارید.", show_alert=True)
+        return
+    ticket_id = int(callback.data.split(":")[1])
+    await db.set_ticket_status(ticket_id, "closed")
+    ticket = await db.get_ticket(ticket_id)
+    await callback.message.answer(f"✅ تیکت #{ticket_id} بسته شد.")
+    try:
+        await bot.send_message(ticket["user_id"], f"🎫 تیکت #{ticket_id} شما توسط پشتیبانی بسته شد.")
+    except Exception as e:
+        logging.warning(f"Could not notify user about closed ticket: {e}")
+    await callback.answer()
+
+
+# ---------- ادمین: لیست تیکت‌های باز ----------
+@dp.callback_query(F.data == "admintickets")
+async def admin_tickets_list(callback: CallbackQuery, state: FSMContext):
+    if not await is_admin(callback.from_user.id):
+        await callback.answer("شما دسترسی ادمین ندارید.", show_alert=True)
+        return
+    tickets = await db.get_open_tickets()
+    if not tickets:
+        await callback.message.edit_text(
+            "🎫 هیچ تیکت باز یا در انتظاری وجود نداره.",
+            reply_markup=back_to_admin_root_kb,
+        )
+        await callback.answer()
+        return
+
+    rows = []
+    for t in tickets:
+        label = TICKET_STATUS_LABEL.get(t["status"], t["status"])
+        rows.append(
+            [InlineKeyboardButton(text=f"#{t['id']} - {t['full_name']} - {label}", callback_data=f"admtview:{t['id']}")]
+        )
+    rows.append([InlineKeyboardButton(text="🔙 بازگشت", callback_data="admintariff:root")])
+    await callback.message.edit_text(
+        f"🎫 <b>تیکت‌های باز</b> ({len(tickets)})", parse_mode="HTML", reply_markup=InlineKeyboardMarkup(inline_keyboard=rows)
+    )
+    await callback.answer()
+
+
+@dp.callback_query(F.data.startswith("admtview:"))
+async def admin_ticket_view(callback: CallbackQuery, state: FSMContext):
+    if not await is_admin(callback.from_user.id):
+        await callback.answer("شما دسترسی ادمین ندارید.", show_alert=True)
+        return
+    ticket_id = int(callback.data.split(":")[1])
+    text = await build_ticket_thread_text(ticket_id)
+    rows = [
+        [InlineKeyboardButton(text="✍️ پاسخ", callback_data=f"ticketreply:{ticket_id}")],
+        [InlineKeyboardButton(text="🔒 بستن تیکت", callback_data=f"ticketclose:{ticket_id}")],
+        [InlineKeyboardButton(text="🔙 بازگشت", callback_data="admintickets")],
+    ]
+    await callback.message.edit_text(text, parse_mode="HTML", reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+    await callback.answer()
 
 
 DEFAULT_RULES_TEXT = (
@@ -1101,6 +1371,7 @@ def admin_menu_kb(user_id: int | None = None) -> InlineKeyboardMarkup:
         [InlineKeyboardButton(text="🤝 تنظیمات رفرال", callback_data="adminreferral")],
         [InlineKeyboardButton(text="💳 تخفیف شارژ کیف پول", callback_data="adminwalletbonus")],
         [InlineKeyboardButton(text="👥 کاربران ربات", callback_data="adminusers:0")],
+        [InlineKeyboardButton(text="🎫 تیکت‌های پشتیبانی", callback_data="admintickets")],
         [InlineKeyboardButton(text="📢 پیام همگانی", callback_data="adminbroadcast")],
         [InlineKeyboardButton(text="🔒 قفل عضویت کانال", callback_data="adminchannel")],
     ]
@@ -1289,13 +1560,22 @@ def admin_channel_kb() -> InlineKeyboardMarkup:
     )
 
 
+async def safe_edit_text(message: Message, text: str, **kwargs) -> None:
+    """مثل message.edit_text ولی اگه محتوای جدید دقیقاً همون محتوای قبلی باشه، ارور نمی‌ده."""
+    try:
+        await message.edit_text(text, **kwargs)
+    except TelegramBadRequest as e:
+        if "message is not modified" not in str(e):
+            raise
+
+
 @dp.callback_query(F.data == "adminchannel")
 async def admin_channel_root(callback: CallbackQuery, state: FSMContext):
     if not await is_admin(callback.from_user.id):
         await callback.answer("شما دسترسی ادمین ندارید.", show_alert=True)
         return
     await state.clear()
-    await callback.message.edit_text(await admin_channel_text(), parse_mode="HTML", reply_markup=admin_channel_kb())
+    await safe_edit_text(callback.message, await admin_channel_text(), parse_mode="HTML", reply_markup=admin_channel_kb())
     await callback.answer()
 
 
@@ -1305,7 +1585,7 @@ async def admin_channel_disable(callback: CallbackQuery, state: FSMContext):
         await callback.answer("شما دسترسی ادمین ندارید.", show_alert=True)
         return
     await db.disable_required_channel()
-    await callback.message.edit_text(await admin_channel_text(), parse_mode="HTML", reply_markup=admin_channel_kb())
+    await safe_edit_text(callback.message, await admin_channel_text(), parse_mode="HTML", reply_markup=admin_channel_kb())
     await callback.answer("قفل عضویت غیرفعال شد.")
 
 
@@ -1324,17 +1604,49 @@ async def admin_channel_set_start(callback: CallbackQuery, state: FSMContext):
     await callback.answer()
 
 
+def normalize_channel_id(raw: str) -> str:
+    """ورودی‌های رایج مثل لینک کامل یا یوزرنیم بدون @ رو به فرمتی که تلگرام می‌شناسه تبدیل می‌کنه."""
+    raw = raw.strip()
+    for prefix in ("https://t.me/", "http://t.me/", "t.me/", "@"):
+        if raw.lower().startswith(prefix):
+            raw = raw[len(prefix):]
+            break
+    raw = raw.strip("/")
+    if raw.lstrip("-").isdigit():
+        return raw  # آیدی عددی کانال، همون‌طوری برگردون
+    return f"@{raw}"  # یوزرنیم - همیشه با @ ذخیره میشه
+
+
 @dp.message(AdminStates.setting_channel_id)
 async def admin_channel_set_id(message: Message, state: FSMContext):
-    channel_id = (message.text or "").strip()
-    if not channel_id:
+    raw = (message.text or "").strip()
+    if not raw:
         await message.answer("لطفاً یه آیدی یا یوزرنیم معتبر بفرستید.")
         return
+
+    channel_id = normalize_channel_id(raw)
+
+    # قبل از ذخیره، چک می‌کنیم ربات اصلاً می‌تونه این چت رو پیدا کنه یا نه
+    try:
+        chat = await bot.get_chat(channel_id)
+    except Exception as e:
+        await message.answer(
+            f"❌ ربات نتونست این کانال رو پیدا کنه.\n"
+            f"خطا: <code>{e}</code>\n\n"
+            f"مطمئن شید:\n"
+            f"1️⃣ ربات رو ادمین همون کانال کردید\n"
+            f"2️⃣ یوزرنیم/آیدی رو درست وارد کردید (مثال: <code>@mychannel</code>)\n\n"
+            f"دوباره امتحان کنید یا /cancel رو بزنید.",
+            parse_mode="HTML",
+        )
+        return
+
     await state.update_data(new_channel_id=channel_id)
     await state.set_state(AdminStates.setting_channel_url)
     await message.answer(
-        "🔗 حالا لینک کانال رو بفرستید (مثال: <code>https://t.me/mychannel</code>) — "
-        "برای کانال‌های خصوصی، لینک دعوت رو بفرستید.",
+        f"✅ کانال «{chat.title or channel_id}» پیدا شد.\n\n"
+        f"🔗 حالا لینک کانال رو بفرستید (مثال: <code>https://t.me/mychannel</code>) — "
+        f"برای کانال‌های خصوصی، لینک دعوت رو بفرستید.",
         parse_mode="HTML",
     )
 

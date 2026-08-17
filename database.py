@@ -146,6 +146,31 @@ async def init_db():
             )
             """
         )
+        await db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS tickets (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                username TEXT,
+                full_name TEXT,
+                status TEXT NOT NULL DEFAULT 'open',
+                created_at TEXT,
+                updated_at TEXT
+            )
+            """
+        )
+        await db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS ticket_messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ticket_id INTEGER NOT NULL,
+                sender TEXT NOT NULL,
+                sender_id INTEGER,
+                text TEXT,
+                created_at TEXT
+            )
+            """
+        )
         await db.commit()
 
         # مهاجرت: ستون payment_method به جدول orders (برای دیتابیس‌های قدیمی‌تر که این ستون رو ندارن)
@@ -762,6 +787,93 @@ async def claim_trial(user_id: int, order_id: int) -> None:
             (user_id, order_id, datetime.now().isoformat()),
         )
         await db.commit()
+
+
+# ---------- سیستم تیکت پشتیبانی ----------
+async def create_ticket(user_id: int, username: str, full_name: str, first_message: str) -> int:
+    now = datetime.now().isoformat()
+    async with aiosqlite.connect(DB_PATH) as db:
+        cursor = await db.execute(
+            """INSERT INTO tickets (user_id, username, full_name, status, created_at, updated_at)
+               VALUES (?, ?, ?, 'open', ?, ?)""",
+            (user_id, username, full_name, now, now),
+        )
+        ticket_id = cursor.lastrowid
+        await db.execute(
+            "INSERT INTO ticket_messages (ticket_id, sender, sender_id, text, created_at) VALUES (?, 'user', ?, ?, ?)",
+            (ticket_id, user_id, first_message, now),
+        )
+        await db.commit()
+        return ticket_id
+
+
+async def add_ticket_message(ticket_id: int, sender: str, sender_id: int, text: str) -> None:
+    now = datetime.now().isoformat()
+    new_status = "answered" if sender == "admin" else "open"
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute(
+            "INSERT INTO ticket_messages (ticket_id, sender, sender_id, text, created_at) VALUES (?, ?, ?, ?, ?)",
+            (ticket_id, sender, sender_id, text, now),
+        )
+        await db.execute(
+            "UPDATE tickets SET status = ?, updated_at = ? WHERE id = ?", (new_status, now, ticket_id)
+        )
+        await db.commit()
+
+
+async def get_ticket(ticket_id: int):
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        cursor = await db.execute("SELECT * FROM tickets WHERE id = ?", (ticket_id,))
+        row = await cursor.fetchone()
+        return dict(row) if row else None
+
+
+async def get_ticket_messages(ticket_id: int):
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        cursor = await db.execute(
+            "SELECT * FROM ticket_messages WHERE ticket_id = ? ORDER BY id ASC", (ticket_id,)
+        )
+        rows = await cursor.fetchall()
+        return [dict(r) for r in rows]
+
+
+async def get_user_tickets(user_id: int, limit: int = 10):
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        cursor = await db.execute(
+            "SELECT * FROM tickets WHERE user_id = ? ORDER BY id DESC LIMIT ?", (user_id, limit)
+        )
+        rows = await cursor.fetchall()
+        return [dict(r) for r in rows]
+
+
+async def get_open_tickets(limit: int = 30):
+    """تیکت‌های باز یا پاسخ‌داده‌شده (یعنی هنوز بسته نشدن) - برای پنل ادمین"""
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        cursor = await db.execute(
+            "SELECT * FROM tickets WHERE status != 'closed' ORDER BY updated_at DESC LIMIT ?", (limit,)
+        )
+        rows = await cursor.fetchall()
+        return [dict(r) for r in rows]
+
+
+async def set_ticket_status(ticket_id: int, status: str) -> None:
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute(
+            "UPDATE tickets SET status = ?, updated_at = ? WHERE id = ?",
+            (status, datetime.now().isoformat(), ticket_id),
+        )
+        await db.commit()
+
+
+async def count_open_tickets() -> int:
+    async with aiosqlite.connect(DB_PATH) as db:
+        cursor = await db.execute("SELECT COUNT(*) FROM tickets WHERE status != 'closed'")
+        row = await cursor.fetchone()
+        return row[0] if row else 0
 
 
 # ---------- رفرال دائمی پورسانتی (کش‌بک نقدی به کیف پول) ----------
